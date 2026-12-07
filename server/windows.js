@@ -169,6 +169,8 @@ function windowsApi() {
       GetWindowRect: { return: 'int32', arguments: ['pointer', 'buffer'] },
       GetWindowTextW: { return: 'int32', arguments: ['pointer', 'buffer', 'int32'] },
       ShowWindow: { return: 'int32', arguments: ['pointer', 'int32'] },
+      GetWindowLongPtrW: { return: 'int64', arguments: ['pointer', 'int32'] },
+      SetWindowLongPtrW: { return: 'int64', arguments: ['pointer', 'int32', 'int64'] },
       SetForegroundWindow: { return: 'int32', arguments: ['pointer'] },
       keybd_event: { return: 'void', arguments: ['uint8', 'uint8', 'uint32', 'uint64'] },
       GetSystemMetrics: { return: 'int32', arguments: ['int32'] },
@@ -349,7 +351,7 @@ export const FOCUS_BROWSER_SCRIPT = [
   "$window = $null",
   'for ($i = 0; $i -lt 12 -and -not $window; $i++) {',
   '  Start-Sleep -Milliseconds 250',
-  "  $window = Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match ' - (Google Chrome|Microsoft.?Edge|Mozilla Firefox)$' } | Select-Object -First 1",
+  "  $window = Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match ' - (Google Chrome|Microsoft.{0,2}Edge|Mozilla Firefox)$' } | Select-Object -First 1",
   '}',
   'if ($window) {',
   '  $handle = $window.MainWindowHandle',
@@ -360,8 +362,9 @@ export const FOCUS_BROWSER_SCRIPT = [
   '}',
 ].join('\n');
 
-// The end of a normal browser window's title, per browser program. Edge has a zero-width space in "Microsoft Edge".
-const BROWSER_TITLES = { chrome: / - Google Chrome$/, msedge: / - Microsoft.?Edge$/, firefox: / - Mozilla Firefox$/ };
+// The end of a normal browser window's title, per browser program. Edge puts a zero-width space before the space in
+// "Microsoft Edge".
+const BROWSER_TITLES = { chrome: / - Google Chrome$/, msedge: / - Microsoft.{0,2}Edge$/, firefox: / - Mozilla Firefox$/ };
 
 /** Bring the window of `processNames` (comma-separated) to the front once the browser shows it (see above). */
 async function focusBrowser(processNames) {
@@ -461,6 +464,36 @@ export async function focusWindow(processId, title) {
   }
   const window = visibleWindows().find((candidate) => candidate.processId === processId && !candidate.outOfSight && candidate.title.startsWith(titleStart));
   if (window) bringToFront(window.handle);
+}
+
+// A tool window has no taskbar button and no Alt+Tab entry. An app window always has a taskbar button.
+const GWL_EXSTYLE = -20;
+const WS_EX_TOOLWINDOW = 0x80n;
+const WS_EX_APPWINDOW = 0x40000n;
+const SW_HIDE = 0;
+const SW_SHOWNOACTIVATE = 4;
+
+/**
+ * Taskbar buttons only for the browser windows of process `processId` that are on a screen.
+ * - The agent's windows out of sight become tool windows. A window moved onto a screen gets its button back.
+ * - Only browser windows, found by their title: the browser's menus and tooltips are tool windows of their own.
+ * - The taskbar sees the change only after the window is hidden and shown again. Shown without activating, it
+ *   keeps drawing.
+ * - Without node:ffi (running from source on a Node.js older than 26.1) the buttons stay.
+ */
+export function updateTaskbarButtons(processId) {
+  if (!ffi) return;
+  const user32 = windowsApi().user32.functions;
+  const titleEnds = [BROWSER_TITLES.chrome, BROWSER_TITLES.msedge];
+  for (const window of visibleWindows()) {
+    if (window.processId !== processId || !titleEnds.some((titleEnd) => titleEnd.test(window.title))) continue;
+    const style = BigInt(user32.GetWindowLongPtrW(window.handle, GWL_EXSTYLE));
+    const newStyle = window.outOfSight ? (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW : style & ~WS_EX_TOOLWINDOW;
+    if (newStyle === style) continue;
+    user32.SetWindowLongPtrW(window.handle, GWL_EXSTYLE, newStyle);
+    user32.ShowWindow(window.handle, SW_HIDE);
+    user32.ShowWindow(window.handle, SW_SHOWNOACTIVATE);
+  }
 }
 
 /** The left edge of the leftmost screen in pixels: 0, or below 0 with a screen left of the main one. */

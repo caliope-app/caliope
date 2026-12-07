@@ -24,6 +24,7 @@ export function mountSidebar(container) {
     'div',
     { class: 'sidebar-top' },
     h('div', { class: 'brand', title: 'Caliope' }, h('img', { src: '/icon.svg', alt: '' }), h('span', { class: 'brand-name' }, 'caliope.')),
+    h('button', { class: 'btn ghost small icon-only', title: 'New project', 'aria-label': 'New project', html: icon('folder-plus', 17), onClick: () => openNewProjectDialog({ onCreated: (project) => actions.openProject(project.folder) }) }),
     h('button', { class: 'btn ghost small icon-only', title: 'New session (Ctrl+N)', 'aria-label': 'New session', html: icon('square-pen', 17), onClick: () => actions.showView('new') }),
     h('button', { class: 'btn ghost small icon-only', title: 'Hide sidebar (Ctrl+B)', 'aria-label': 'Hide sidebar', html: icon('panel-left', 17), onClick: () => emit('sidebar:toggle') }),
   );
@@ -145,7 +146,7 @@ export function mountSidebar(container) {
       h('button', { class: state.sidebar.tab === 'archived' ? 'active' : '', onClick: () => setTab('archived') }, `Archived${archivedCount ? ` (${archivedCount})` : ''}`),
     );
     if (state.sidebar.tab === 'projects') {
-      tabsElement.append(tabs, h('span', { class: 'grow' }), h('button', { class: 'btn ghost small icon-only', title: 'New project', 'aria-label': 'New project', html: icon('folder-plus', 16), onClick: () => openNewProjectDialog({ onCreated: (project) => actions.openProject(project.folder) }) }));
+      tabsElement.append(tabs);
       return;
     }
     const groupButton = h('button', {

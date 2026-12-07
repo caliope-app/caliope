@@ -3,9 +3,10 @@
 // - One browser profile per project folder, under the data folder, never the user's own browser profile.
 //   Each is its own folder and browser process, so a login for one client's project stays out of
 //   another's, and logins last across sessions and restarts.
-// - One window per session, kept left of every screen: a covered or off-screen window keeps drawing, a
-//   minimized one does not, and a tab behind another tab does not either. The user watches and takes over
-//   in the app's Browser panel (a live screencast), or shows the window for prompts the panel cannot show.
+// - One window per session, kept left of every screen and without a taskbar button: a covered or
+//   off-screen window keeps drawing, a minimized one does not, and a tab behind another tab does not
+//   either. The user watches and takes over in the app's Browser panel (a live screencast), or shows the
+//   window for prompts the panel cannot show.
 // - Caliope talks to the browser over its debugging pipe, not a debugging port: a port on 127.0.0.1 has
 //   no password, so any program or other Windows account on the PC could take over the browser. The
 //   browser closes when Caliope's server stops.
@@ -15,7 +16,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { agentBrowser, killProcessTree, copyImageToClipboard, virtualScreenLeft, focusWindow } from '../windows.js';
+import { agentBrowser, killProcessTree, copyImageToClipboard, virtualScreenLeft, focusWindow, updateTaskbarButtons } from '../windows.js';
 import { sleep, sha256, abortError, isAbortError, siteOf } from '../util.js';
 import { ToolInputError } from './fs-tools.js';
 import { pathKey } from './paths.js';
@@ -504,6 +505,7 @@ export class AgentBrowser {
     const placement = this.headless ? {} : { left: await this.hiddenLeft(), top: 40, ...WINDOW_SIZE };
     const { targetId } = await connection.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true, ...placement });
     await this.closeLaunchWindow(connection);
+    updateTaskbarButtons(this.instances.get(connection.key).pid);
     const tab = await this.attach(connection, targetId, connection.key);
     this.tabs.set(sessionId, tab);
     return { connection, tab };
@@ -758,6 +760,7 @@ export class AgentBrowser {
     await tab.connection.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
     const bounds = visible ? SHOWN_WINDOW : { left: await this.hiddenLeft(), top: 40 };
     await tab.connection.send('Browser.setWindowBounds', { windowId, bounds });
+    updateTaskbarButtons(this.instances.get(tab.key).pid);
     tab.shown = visible;
     if (visible) await this.focusTarget(tab.connection, tab.targetId, tab.key);
   }

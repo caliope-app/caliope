@@ -256,11 +256,12 @@ export class AuthManager {
       } catch (error) {
         // Windows encrypts it inside Caliope's own Node.js (node:ffi, Node.js 26.1 and later). When it can't,
         // for example running from source on an older Node.js, the sign-in lasts until Caliope closes instead of failing.
+        // A sign-in that the installed Caliope saved stays in the file for its next start.
         this.log.warn('The sign-in could not be saved encrypted; it lasts until Caliope closes.', error.message);
         record.saveFailed = error.message;
       }
     }
-    if (!remembered) await writeJsonAtomic(this.file, {});
+    if (!remember) await writeJsonAtomic(this.file, {});
     record.remembered = remembered;
     this.record = record;
     this.loadError = null;

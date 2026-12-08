@@ -40,24 +40,24 @@ test('window lookups and the screen edge work through node:ffi', { skip }, async
   assert.ok(Number.isInteger(await virtualScreenLeft()));
 });
 
-test('without node:ffi, a remembered sign-in lasts until Caliope closes and says which Node.js it needs', { skip: hasFfi ? 'this Node.js has node:ffi' : false }, async () => {
+test('without node:ffi, a remembered sign-in lasts until Caliope closes and keeps the one the release saved', { skip: hasFfi ? 'this Node.js has node:ffi' : false }, async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'caliope-auth-'));
   const file = path.join(folder, 'auth.json');
   const options = { file, config: { plainSecrets: false }, settings: { get: () => ({}) }, log: { info() {}, warn() {}, error() {} } };
+  const savedByRelease = JSON.stringify({ kind: 'oauth', login: 'someone', token: { dpapi: 'AQAAANCMnd8BFdERjHoAwE' } });
   try {
+    // A sign-in that the release saved can't be read here, and the message says why.
+    fs.writeFileSync(file, savedByRelease);
     const auth = new AuthManager(options);
+    await auth.load();
+    assert.equal(auth.status().signedIn, false);
+    assert.match(auth.status().error, /needs Node\.js 26\.1 or newer/);
+
     await auth.saveRecord({ kind: 'oauth', githubToken: 'gho_memory', login: 'someone', savedAt: new Date().toISOString() }, true);
     assert.equal(auth.status().signedIn, true);
     assert.equal(auth.status().remembered, false);
     assert.match(auth.status().saveFailed, /needs Node\.js 26\.1 or newer/);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {}, 'nothing is saved, also not through PowerShell');
-
-    // A sign-in that the release saved can't be read here, and the message says why.
-    fs.writeFileSync(file, JSON.stringify({ kind: 'oauth', login: 'someone', token: { dpapi: 'AQAAANCMnd8BFdERjHoAwE' } }));
-    const reloaded = new AuthManager(options);
-    await reloaded.load();
-    assert.equal(reloaded.status().signedIn, false);
-    assert.match(reloaded.status().error, /needs Node\.js 26\.1 or newer/);
+    assert.equal(fs.readFileSync(file, 'utf8'), savedByRelease, 'the release keeps its sign-in, and nothing is saved through PowerShell');
   } finally {
     fs.rmSync(folder, { recursive: true, force: true });
   }

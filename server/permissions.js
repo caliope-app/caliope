@@ -97,7 +97,8 @@ export async function authorize(runner, session, tool, toolUse, prepared, signal
     const projectFolder = realPath(session.meta.cwd);
     const target = realPath(prepared.absolutePath);
     const inside = isInside(projectFolder, target);
-    const steering = inside ? steeringFileWarning(path.relative(projectFolder, target)) : null;
+    // Also outside the folder: the repository's .mcp.json above a subfolder, or a skill in ~/.claude or ~/.copilot.
+    const steering = steeringFileWarning(path.relative(projectFolder, target));
     if (mode === 'full' || ((mode === 'edits' || mode === 'auto') && inside && !steering)) return allowed;
     const request = { request: 'edit', tool: tool.name, path: prepared.shownPath, outside: !inside, warning: steering, preview: changePreview(prepared) };
     // Auto mode, a file outside the project: the safety check decides, as for commands and in Claude Code. A file
@@ -114,13 +115,15 @@ export async function authorize(runner, session, tool, toolUse, prepared, signal
     const command = toolUse.input.command;
     const input = typeof toolUse.input.input === 'string' ? toolUse.input.input : null;
     const cwd = toolUse.input.cwd || '.';
-    const runsIn = resolvePath(session.meta.cwd, cwd);
-    if (isInside(manager.config.dataDir, runsIn)) {
+    const written = resolvePath(session.meta.cwd, cwd);
+    // The real folder: a junction or short name can lead into the data folder under another name.
+    const runsIn = realPath(written);
+    if (isInside(realPath(manager.config.dataDir), runsIn)) {
       return { allowed: false, message: 'Commands may not run in Caliope\'s own data folder, which holds the sign-in and the sessions.' };
     }
     // Allow rules compare text, so an allowed Get-Content could read Caliope's sign-in or launch secret: a command
     // that names the data folder always asks, also with full access. A rule could never let it run, so none is offered.
-    const namesData = namesDataFolder(`${command}\n${input || ''}`, manager.config.dataDir, runsIn);
+    const namesData = namesDataFolder(`${command}\n${input || ''}`, manager.config.dataDir, written);
     const request = {
       request: 'command',
       tool: tool.name,
@@ -135,10 +138,12 @@ export async function authorize(runner, session, tool, toolUse, prepared, signal
     if (mode === 'full') return allowed;
     // Plan mode only looks around: every command asks, so nothing changes without the user seeing it.
     if (mode === 'plan') return ask(request);
-    // An allow rule names a program, not what it reads on standard input ("python -" runs any input).
+    // An allow rule names a program, not what it reads on standard input ("python -" runs any input). It covers
+    // commands that run in the session's folder: elsewhere, "git diff" or "npm test" work on other files.
     const projectRules = manager.projects.get(projectFolderOf(session.meta)).allowedCommands;
     const prefixes = [...manager.settings.get().allowedCommands, ...projectRules, ...session.data.allowRules];
-    if (input === null && commandAllowed(command, prefixes)) return allowed;
+    const folder = realPath(session.meta.cwd);
+    if (input === null && isInside(folder, runsIn) && commandAllowed(command, prefixes, { folder, cwd: runsIn })) return allowed;
     if (mode === 'auto') {
       const verdict = await manager.classifyCommand(session, { command, cwd, description: request.description, input, background: Boolean(toolUse.input.background) }, signal);
       if (verdict.decision === 'allow') return allowed;
@@ -325,24 +330,25 @@ function refusedSpelling(manager, session, absolutePath, { editing }) {
 }
 
 /**
- * Why an edit to this file (relative to the project folder) always asks, or null: files that can run
+ * Why an edit to this file (relative to the project folder, also above it) always asks, or null: files that can run
  * programs or add tools (git's own folder, MCP servers, skills and commands). Instruction files such as
  * AGENTS.md are ordinary edits.
  */
 export function steeringFileWarning(relativePath) {
   const joined = relativePath.replace(/\\/g, '/').toLowerCase();
   if (joined.split('/').includes('.git')) return 'This file is part of git\'s own data: its hooks and settings can run programs during ordinary git commands. Changes to it always need your approval.';
-  const steers = joined.split('/').at(-1) === '.mcp.json' || /(^|\/)\.(claude|agents)\//.test(joined) || /(^|\/)\.github\/(prompts|skills)\//.test(joined);
+  const steers = joined.split('/').at(-1) === '.mcp.json' || /(^|\/)\.(claude|agents|copilot)\//.test(joined) || /(^|\/)\.github\/(prompts|skills)\//.test(joined);
   return steers ? 'This file gives the agent tools, skills or commands. Changes to it always need your approval.' : null;
 }
 
 /**
  * True when the agent may see pages of `host` without asking: approved in this session or project, or allowed by the mode.
  * - Never Caliope's own address (on `caliopePort`): a page that lands there is not shown, and a batch stops there.
+ * - Never a page whose site is unknown (`host` null): the browser did not answer, or the page is on no web site.
  */
 export function hostApproved(session, host, projectSites = [], caliopePort = 0) {
   const mode = session.meta.mode;
-  const approved = !isCaliopeSite(host, caliopePort) && (!host || mode === 'full' || mode === 'auto' || session.data.allowedHosts.includes(host) || projectSites.includes(host));
+  const approved = Boolean(host) && !isCaliopeSite(host, caliopePort) && (mode === 'full' || mode === 'auto' || session.data.allowedHosts.includes(host) || projectSites.includes(host));
   return approved;
 }
 

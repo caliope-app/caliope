@@ -29,7 +29,15 @@ export async function runMetaTool(runner, session, toolUse, signal, assistant) {
       return { block: toolResultBlock(toolUse, outcome), stopTurn: outcome.stopTurn };
     }
     case 'remember': {
-      const result = await manager.remember(projectFolderOf(session.meta), input.note, input.replace);
+      // A note steers every later session in the project, as an instruction file does: in ask and plan mode the
+      // user sees it first, like an edit there, as the text the memory keeps (see remember in agent.js).
+      const note = String(input.note || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+      const replace = String(input.replace || '').replace(/\s+/g, ' ').trim().replace(/^- /, '') || null;
+      if ((note || replace) && (session.meta.mode === 'ask' || session.meta.mode === 'plan')) {
+        const permission = await askPermission(runner, session, toolUse, { request: 'remember', tool: 'remember', note, replace }, signal);
+        if (!permission.allowed) return { block: toolResultBlock(toolUse, { content: permission.message, isError: true }), stopTurn: permission.stopTurn };
+      }
+      const result = await manager.remember(projectFolderOf(session.meta), note, replace);
       return { block: toolResultBlock(toolUse, result) };
     }
     case 'schedule': {

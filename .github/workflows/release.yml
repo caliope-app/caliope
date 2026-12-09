@@ -8,8 +8,9 @@
 # - manifest.json.sig is the Ed25519 signature of manifest.json in base64, made with the CALIOPE_SIGNING_KEY secret
 #   (a PKCS#8 PEM key). The in-app update installs only a manifest that matches RELEASE_PUBLIC_KEY in server/config.js.
 # node-security.yml calls this with a Node.js version. It then also raises the patch version, and commits and
-# tags that only after the checks passed. With dry_run it goes through the same steps, but pushes and publishes
-# nothing.
+# tags that only after the checks passed. It rebuilds the latest release only: when main has commits after that
+# release's tag, it stops, so nothing unreleased goes out unseen. With dry_run it goes through the same steps, but
+# pushes and publishes nothing.
 name: Release
 
 on:
@@ -52,6 +53,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Check that main is the latest release
+        if: inputs.node
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          git fetch --depth=1 origin "refs/tags/v${version}:refs/tags/v${version}"
+          if ($LASTEXITCODE -ne 0) { Write-Error "The tag v$version is missing."; exit 1 }
+          if ((git rev-parse "v${version}^{commit}") -ne (git rev-parse HEAD)) { Write-Error "main has commits after v$version. Release them by hand first; this run publishes nothing."; exit 1 }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # Without check-latest the runner's cached Node.js is used, which can be behind.

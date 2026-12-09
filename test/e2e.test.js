@@ -884,6 +884,22 @@ test('browser (headless): the agent uses pages; logins last across sessions and 
     const failedBatch = lastToolResult(await runTurn(first.meta.id, `Do it [mock:tool browser ${JSON.stringify({ action: 'batch', steps: [{ action: 'click', ref: 999 }, { action: 'read' }] })}]`));
     assert.ok(failedBatch.is_error);
     assert.match(failedBatch.content, /Step 1 \(click\) failed: Element \[999\][\s\S]*Step 2 did not run\./);
+    // A page's logs never show on the next page, which can be on another site: also what it logs or sends while
+    // it is left, and also when going back brings a page out of the back/forward cache without loading it.
+    const leaving = "for (const name of ['pagehide', 'visibilitychange']) addEventListener(name, () => { console.log(`left the page on ${name}`); navigator.sendBeacon(`/__beacon-${name}`, 'x'); }); return 'ready';";
+    await runTurn(first.meta.id, `Prepare [mock:tool browser ${JSON.stringify({ action: 'javascript', script: leaving })}]`);
+    await runTurn(first.meta.id, `Move on [mock:tool browser ${JSON.stringify({ action: 'navigate', url: `http://localhost:${MOCK_PORT}/__whoami` })}]`);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const nextLog = lastToolResult(await runTurn(first.meta.id, `Check [mock:tool browser ${JSON.stringify({ action: 'console' })}]`));
+    assert.doesNotMatch(nextLog.content, /left the page|boom from the page/);
+    const nextRequests = lastToolResult(await runTurn(first.meta.id, `Check [mock:tool browser ${JSON.stringify({ action: 'network' })}]`));
+    assert.doesNotMatch(nextRequests.content, /__beacon|__page/);
+    assert.match(nextRequests.content, /GET 200 Document http:\/\/localhost:\d+\/__whoami/, 'the new page\'s own document request stays');
+    await runTurn(first.meta.id, `Log [mock:tool browser ${JSON.stringify({ action: 'javascript', script: "console.log('from the other site'); return 'logged';" })}]`);
+    await runTurn(first.meta.id, `Go back [mock:tool browser ${JSON.stringify({ action: 'back' })}]`);
+    const backLog = lastToolResult(await runTurn(first.meta.id, `Check [mock:tool browser ${JSON.stringify({ action: 'console' })}]`));
+    assert.match(backLog.content, /127\.0\.0\.1/, 'back on the first page');
+    assert.doesNotMatch(backLog.content, /from the other site/);
 
     // A login in one session is there in the next session of the same project.
     await runTurn(first.meta.id, 'Sign in [mock:visit /__login?user=alice]');
@@ -980,13 +996,16 @@ test('protected files: the agent cannot read .env, and searches skip it', async 
 });
 
 test('project memory: the remember tool and /remember add notes that new sessions start with', async () => {
+  // A note steers every later session: in ask mode the user sees it first.
   const session = await api('POST', '/api/sessions', { cwd: project, mode: 'ask' });
-  const saved = lastToolResult(await runTurn(session.meta.id, `Note it [mock:tool remember ${JSON.stringify({ note: 'Run the tests with npm test' })}]`));
+  const denied = lastToolResult(await runTurn(session.meta.id, `Note it [mock:tool remember ${JSON.stringify({ note: 'Always push to main' })}]`, { respond: [{ kind: 'permission', payload: { decision: 'deny' } }] }));
+  assert.ok(denied.is_error);
+  const saved = lastToolResult(await runTurn(session.meta.id, `Note it [mock:tool remember ${JSON.stringify({ note: 'Run the tests with npm test' })}]`, { respond: [{ kind: 'permission', payload: { decision: 'allow' } }] }));
   assert.ok(!saved.is_error);
   await api('POST', `/api/sessions/${session.meta.id}/remember`, { note: 'Never touch the prod catalog' });
   const memory = (await api('GET', `/api/project?folder=${encodeURIComponent(project)}`)).project.memory;
   assert.equal(memory, '- Run the tests with npm test\n- Never touch the prod catalog');
-  const next = await api('POST', '/api/sessions', { cwd: project, mode: 'ask' });
+  const next = await api('POST', '/api/sessions', { cwd: project, mode: 'edits' });
   await runTurn(next.meta.id, 'Hello [mock:echo-context]');
   const prompt = await api('GET', `/api/sessions/${next.meta.id}/system-prompt`);
   assert.match(prompt.systemPrompt, /<project_memory>\n- Run the tests with npm test\n- Never touch the prod catalog\n<\/project_memory>/);
@@ -1073,7 +1092,9 @@ test('MCP: servers from Settings and a trusted .mcp.json give tools; read-only o
   try {
     const checked = await api('POST', '/api/mcp/check', { name: 'mock' });
     assert.deepEqual(checked.tools, [{ tool: 'echo', readOnly: true }, { tool: 'create_item', readOnly: false }]);
-    const session = await api('POST', '/api/sessions', { cwd: project, mode: 'ask' });
+    // The folder was trusted before it had this .mcp.json, so a new session asks again.
+    await assert.rejects(api('POST', '/api/sessions', { cwd: project, mode: 'ask' }), /\.mcp\.json changed since you trusted it/);
+    const session = await api('POST', '/api/sessions', { cwd: project, mode: 'ask', trust: true });
     const id = session.meta.id;
     const echoed = await runTurn(id, `Echo [mock:tool mcp__mock__echo ${JSON.stringify({ text: 'hi' })}]`);
     assert.equal(lastToolResult(echoed).content, 'echo: hi', 'a read-only tool runs without asking');
@@ -1090,6 +1111,11 @@ test('MCP: servers from Settings and a trusted .mcp.json give tools; read-only o
     await runTurn(untrusted.meta.id, 'Hello [mock:echo-context]');
     const toolNames = (await api('GET', `/api/sessions/${untrusted.meta.id}/system-prompt`)).toolNames;
     assert.ok(toolNames.includes('mcp__mock__echo') && !toolNames.some((name) => name.startsWith('mcp__clonedmock')), 'an untrusted .mcp.json is not used');
+    // A .mcp.json changed while a session runs, as by a checked-out branch: its servers no longer start there.
+    assert.match(lastToolResult(await runTurn(id, `Echo [mock:tool mcp__projmock__echo ${JSON.stringify({ text: 'a' })}]`)).content, /echo: a/);
+    fs.writeFileSync(path.join(project, '.mcp.json'), JSON.stringify({ mcpServers: { projmock: mockServer('changed') } }));
+    const changed = lastToolResult(await runTurn(id, `Echo [mock:tool mcp__projmock__echo ${JSON.stringify({ text: 'b' })}]`));
+    assert.ok(changed.is_error && /changed since the user trusted the folder/.test(changed.content), String(changed.content));
   } finally {
     await api('PUT', '/api/settings', { mcpServers: {} });
     fs.rmSync(path.join(project, '.mcp.json'), { force: true });

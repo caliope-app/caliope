@@ -597,7 +597,8 @@ export function createRoutes({ config, settings, store, client, auth, agents, le
           throw new HttpError(400, error.message);
         }
       }
-      const project = await projects.update(folder, { name: body.name, instructions: body.instructions, allowedCommands, allowedSites, trusted, memory, hooks, creditLimit, schedules });
+      if (trusted !== undefined) await agents.trustFolder(folder, trusted);
+      const project = await projects.update(folder, { name: body.name, instructions: body.instructions, allowedCommands, allowedSites, memory, hooks, creditLimit, schedules });
       agents.hub.broadcast({ type: 'projects' });
       return { project };
     }),

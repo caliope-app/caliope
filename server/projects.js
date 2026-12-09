@@ -41,6 +41,7 @@ export class ProjectStore {
    * - `allowedCommands`: command prefixes that run without asking in every session of this project.
    * - `allowedSites`: sites (scheme, host and port) the agent's browser may act on in every session of this project.
    * - `trusted`: true or false once the user answered "Do you trust this folder?", else null.
+   * - `mcpFingerprint`: the fingerprint of the folder's .mcp.json when the user trusted it, null without one.
    * - `memory`: notes the agent and the user keep for this project (see the remember tool).
    * - `hooks`: commands Caliope runs after the agent edits a file (see hooks.js).
    * - `creditLimit`: AI credits this project may spend per calendar month, 0 for no limit.
@@ -55,6 +56,7 @@ export class ProjectStore {
       allowedCommands: saved?.allowedCommands || [],
       allowedSites: saved?.allowedSites || [],
       trusted: typeof saved?.trusted === 'boolean' ? saved.trusted : null,
+      mcpFingerprint: saved?.mcpFingerprint || null,
       memory: saved?.memory || '',
       hooks: saved?.hooks || [],
       creditLimit: saved?.creditLimit || 0,
@@ -70,7 +72,7 @@ export class ProjectStore {
     return projects;
   }
 
-  async update(folder, { name, instructions, allowedCommands, allowedSites, trusted, memory, hooks, creditLimit, schedules }) {
+  async update(folder, { name, instructions, allowedCommands, allowedSites, trusted, mcpFingerprint, memory, hooks, creditLimit, schedules }) {
     const key = pathKey(folder);
     const current = this.projects[key] || {};
     const commands = Array.isArray(allowedCommands) ? allowedCommands : current.allowedCommands || [];
@@ -82,6 +84,7 @@ export class ProjectStore {
       allowedCommands: [...new Set(commands.map((command) => String(command).trim()).filter(Boolean))].slice(0, 200),
       allowedSites: [...new Set(sites.map((site) => String(site).trim()).filter(Boolean))].slice(0, 200),
       trusted: typeof trusted === 'boolean' ? trusted : typeof current.trusted === 'boolean' ? current.trusted : null,
+      mcpFingerprint: mcpFingerprint !== undefined ? mcpFingerprint : current.mcpFingerprint || null,
       memory: typeof memory === 'string' ? memory.slice(0, MAX_MEMORY_CHARS) : current.memory || '',
       hooks: Array.isArray(hooks) ? hooks : current.hooks || [],
       creditLimit: Number.isFinite(creditLimit) ? Math.min(1000000, Math.max(0, creditLimit)) : current.creditLimit || 0,

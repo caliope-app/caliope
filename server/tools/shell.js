@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { newId, stripAnsi, truncateMiddle, formatDuration } from '../util.js';
 import { killProcessTree, POWERSHELL } from '../windows.js';
-import { resolvePath, displayPath } from './paths.js';
+import { resolvePath, displayPath, isInside } from './paths.js';
 import { ToolInputError } from './fs-tools.js';
 
 const MAX_RESULT_CHARS = 30000;
@@ -391,20 +391,47 @@ export const commandOutputTool = {
 };
 
 /**
- * Split a command into simple parts at ; && || | and line breaks, to check each against allow rules.
+ * Split a command into simple parts at ; & | and line breaks outside quotes, to check each against allow rules.
  * - Returns null when the command uses constructs that make a prefix check unreliable: parentheses
  *   (PowerShell runs `git status (Remove-Item x)` as two commands), subexpressions, backticks,
  *   redirection to files, script blocks, or control characters other than tab and line breaks
  *   (PowerShell also ends a statement at a lone carriage return).
+ * - Also null when PowerShell and cmd could see other parts than this split: a separator inside quotes (text
+ *   in PowerShell, but cmd has no single quotes), a " inside single quotes (PowerShell 5.1 passes it on as it is),
+ *   a quote left open, --% (PowerShell passes the rest of the line on as it is, ; too) or cmd's ^ before a
+ *   separator, a quote or a line break (it makes them plain text). PowerShell also takes typographic quotes.
  */
 export function splitCommandParts(command) {
   if (/[`(){}<>]/.test(command)) return null;
   if (/[\x00-\x08\x0b-\x1f\x7f\x85\p{Zl}\p{Zp}]/u.test(command.replace(/\r\n/g, '\n'))) return null;
-  const parts = command
-    .split(/\r?\n|;|&&|\|\||\||&/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return parts;
+  if (/--%|\^[;&|\r\n"'“-„‘-‛]/.test(command)) return null;
+  const parts = [];
+  let part = '';
+  let quote = null;
+  for (const char of command) {
+    const kind = quoteKind(char);
+    if (quote) {
+      if (/[;&|\r\n]/.test(char) || (quote === "'" && kind === '"')) return null;
+      if (kind === quote) quote = null;
+    } else if (kind) {
+      quote = kind;
+    } else if (/[;&|\r\n]/.test(char)) {
+      parts.push(part);
+      part = '';
+      continue;
+    }
+    part += char;
+  }
+  if (quote) return null;
+  parts.push(part);
+  const simpleParts = parts.map((item) => item.trim()).filter(Boolean);
+  return simpleParts;
+}
+
+/** '"' or "'" for a double or single quote, also a typographic one PowerShell reads as such (“ ” „ ‘ ’ ‚ ‛), else null. */
+function quoteKind(char) {
+  const kind = /["“-„]/.test(char) ? '"' : /['‘-‛]/.test(char) ? "'" : null;
+  return kind;
 }
 
 /**
@@ -412,15 +439,21 @@ export function splitCommandParts(command) {
  * - A rule allows its own command and that command with more words, so "git log" allows "git log -5".
  * - A rule whose program prints files ("type notes.txt") allows only that exact command: more words could name more
  *   files. Only the program counts (see commandProgram), so "git diff HEAD" is an ordinary rule.
+ * - No rule allows git to run a program or reach a file or repository outside the project (see gitReachesBeyond):
+ *   "git log" allows git log -5, not git log --output=<file>. `folder` and `cwd` are the project folder and the folder
+ *   the command runs in.
  * - Allow rules are a convenience for repeated commands, not a sandbox: they compare text.
  */
-export function commandAllowed(command, prefixes) {
+export function commandAllowed(command, prefixes, { folder = null, cwd = null } = {}) {
   if (prefixes.length === 0) return false;
   const parts = splitCommandParts(command);
   if (!parts || parts.length === 0) return false;
+  // cmd passes ; on to the program, so there git grep -e a;git log -Ocmd is one git grep with -Ocmd.
+  if (command.split(/[&|\r\n]/).some((cmdPart) => gitReachesBeyond(cmdPart, folder, cwd))) return false;
   const normalizedPrefixes = prefixes.map((prefix) => prefix.trim().toLowerCase()).filter(Boolean);
   const exactRules = new Set(normalizedPrefixes.filter((prefix) => FILE_READERS.test(commandProgram(prefix.split(/\s+/)).name)));
   const allowed = parts.every((part) => {
+    if (gitReachesBeyond(part, folder, cwd)) return false;
     const lower = part.toLowerCase();
     return normalizedPrefixes.some((prefix) => lower === prefix || (!exactRules.has(prefix) && lower.startsWith(`${prefix} `)));
   });
@@ -433,20 +466,106 @@ const FILE_READERS = /^(get-content|gc|type|cat|more|less|head|tail|select-strin
 const DELETERS = /^(remove-item|ri|rm|rmdir|rd|del|erase|rimraf|clear-content|clc|format|format-volume|clear-disk|diskpart)$/;
 // Interpreters and launchers: what they run comes after their options.
 const LAUNCHERS = /^(python\d*|py|node|npx|uv|uvx|deno|bun|cmd|powershell|pwsh|bash|sh|wsl|java|ruby|perl|php)(\.exe)?$/i;
+// git options that run a program of the command's choice, read or write a file or reach another repository:
+// git grep -O<program>, git fetch --upload-pack=<program>, git log --output=<file>, git diff --no-index <file> <file>,
+// git commit -F <file>, git push --repo=<folder>.
+const GIT_RISKY_OPTIONS = ['output', 'output-directory', 'open-files-in-pager', 'upload-pack', 'receive-pack', 'exec', 'extcmd', 'ext-diff', 'template', 'config', 'no-index', 'contents', 'add-file', 'file', 'signature-file', 'description-file', 'pathspec-from-file', 'ignore-revs-file', 'repo'];
+// The same as short options, per subcommand: in git grep, -F is only "fixed strings".
+const GIT_RISKY_SHORT = { grep: 'Of', rebase: 'x', difftool: 'x', clone: 'uc', commit: 'Ft', merge: 'F', tag: 'F', notes: 'F', blame: 'S', archive: 'o', 'format-patch': 'o' };
+// Steps that run a command: git submodule foreach <command>, git bisect run <command>.
+const GIT_RISKY_STEPS = { submodule: 'foreach', bisect: 'run' };
+// Subcommands that run a program they are given (filter-branch --tree-filter, instaweb --httpd, send-email
+// --sendmail-cmd) or serve folders to the network (daemon).
+const GIT_RISKY_COMMANDS = new Set(['filter-branch', 'instaweb', 'send-email', 'daemon']);
+// Subcommands that reach another repository. One in a folder on this PC runs that folder's hooks (git push ./other).
+const GIT_REMOTE_COMMANDS = new Set(['push', 'fetch', 'pull', 'ls-remote', 'clone', 'remote']);
+
+/**
+ * True when a part of a command runs git in a way no allow rule covers: an option, step or subcommand from the lists
+ * above, a setting before the subcommand (git -c core.fsmonitor=<program>), a path outside the project folder (git diff
+ * then compares any two files), or a repository in a folder on this PC.
+ * - `folder`: the project folder. `cwd`: the folder the command runs in. Without them, every absolute path counts.
+ * - git gets a word without its quotes and cmd's ^ (--out"put" is --output), PowerShell passes a , -O as two
+ *   words, and git takes a long option shortened (--upload-p) and short options joined (-nO<program>).
+ * - A variable can turn a word into an option or a path (PowerShell: C$null:\ is C:\), so a $ anywhere, a splat
+ *   (@name) and a cmd %NAME% count too. That also catches some harmless text, such as --format=%H%n%s.
+ * - git counts wherever it is in the part: behind cmd /c, inside quotes, or by its path.
+ */
+function gitReachesBeyond(part, folder, cwd) {
+  const words = part.replace(/["'^“-„‘-‛]/g, '').split(/[\s,]+/).filter(Boolean);
+  const at = words.findIndex((word) => programName(word) === 'git');
+  if (at === -1) return false;
+  if (/%[^%\s]*%/.test(part) || words.slice(at + 1).some((word) => /\$|^@/.test(word))) return true;
+  const subcommandAt = gitSubcommandAt(words, at);
+  const subcommand = subcommandAt === -1 ? null : words[subcommandAt].toLowerCase();
+  const outside = (text) => namesOutside(text, folder, cwd);
+  const risky = words.slice(at + 1).some((word, offset) => {
+    const index = at + 1 + offset;
+    if (index === subcommandAt) return outside(word) || GIT_RISKY_COMMANDS.has(subcommand);
+    const afterSubcommand = subcommandAt !== -1 && index > subcommandAt;
+    if (word.startsWith('--')) {
+      const [option, ...value] = word.slice(2).split('=');
+      const name = option.toLowerCase();
+      const riskyName = afterSubcommand ? name !== '' && GIT_RISKY_OPTIONS.some((risk) => risk.startsWith(name)) : /^(config-env|exec-path)/.test(name);
+      return outside(value.join('=')) || riskyName;
+    }
+    if (word.startsWith('-')) {
+      const riskyLetter = afterSubcommand ? [...(GIT_RISKY_SHORT[subcommand] || '')].some((letter) => word.includes(letter)) : word.startsWith('-c');
+      return outside(word.slice(2)) || riskyLetter;
+    }
+    const riskyStep = afterSubcommand && (word.toLowerCase() === GIT_RISKY_STEPS[subcommand] || (GIT_REMOTE_COMMANDS.has(subcommand) && localRepository(word, cwd)));
+    return outside(word) || riskyStep;
+  });
+  return risky;
+}
+
+// Options before git's subcommand that take the next word as their value: git -C <folder> status.
+const GIT_VALUE_OPTIONS = /^(-[Cc]|--(git-dir|work-tree|namespace|super-prefix|config-env|attr-source))$/;
+
+/**
+ * Index in `words` of git's subcommand, or -1: the first word after git (at index `gitAt`) that is no option and not
+ * the value of an option before it, so git -C sub reset counts as reset.
+ */
+function gitSubcommandAt(words, gitAt) {
+  const subcommandAt = words.findIndex((word, index) => index > gitAt && !word.startsWith('-') && !GIT_VALUE_OPTIONS.test(words[index - 1]));
+  return subcommandAt;
+}
+
+/**
+ * True when `text` is a path outside `folder`: absolute, from the drive root, a network path, ~, or climbing out
+ * with .. (resolved from `cwd`). Without `folder`, any such path.
+ */
+function namesOutside(text, folder, cwd) {
+  const pathLike = /^([a-z]:|[\\/~])/i.test(text) || text.split(/[\\/]/).includes('..');
+  if (!pathLike) return false;
+  if (!folder || text.startsWith('~')) return true;
+  const outside = !isInside(folder, path.win32.resolve(cwd || folder, text));
+  return outside;
+}
+
+/** True when `word` names a repository on this PC: a path, a file: address, or a file or folder where the command runs. */
+function localRepository(word, cwd) {
+  const local = /^(\.|[\\/~]|[a-z]:|file:)/i.test(word) || (Boolean(cwd) && fs.existsSync(path.win32.resolve(cwd, word)));
+  return local;
+}
 
 /**
  * The program a command runs, for the reader and delete checks.
- * - `words`: the command split at spaces. Returns { at, name }: the program's index in `words`, and its name.
- * - The name is the file name in lower case, without quotes, .exe or .com: C:\Windows\System32\findstr.exe is findstr.
+ * - `words`: the command split at spaces. Returns { at, name }: the program's index in `words`, and its name (see programName).
  * - After a launcher (cmd /c, powershell -Command, npx…) it is the program the launcher runs, so cmd /c "del x.txt"
  *   runs del. Later words, such as a filter after a pipe, never count.
  */
 function commandProgram(words) {
-  const nameOf = (word) => path.win32.basename(word.replace(/["']/g, '')).toLowerCase().replace(/\.(exe|com)$/, '');
-  const launched = LAUNCHERS.test(nameOf(words[0])) ? words.findIndex((word, index) => index > 0 && !/^[-/]/.test(word)) : -1;
+  const launched = LAUNCHERS.test(programName(words[0])) ? words.findIndex((word, index) => index > 0 && !/^[-/]/.test(word)) : -1;
   const at = launched === -1 ? 0 : launched;
-  const program = { at, name: nameOf(words[at]) };
+  const program = { at, name: programName(words[at]) };
   return program;
+}
+
+/** A program's file name in lower case, without quotes, .exe or .com: C:\Windows\System32\findstr.exe is findstr. */
+function programName(word) {
+  const name = path.win32.basename(word.replace(/["'“-„‘-‛]/g, '')).toLowerCase().replace(/\.(exe|com)$/, '');
+  return name;
 }
 
 /**
@@ -468,8 +587,9 @@ export function readerWithoutFile(rule) {
  * - Programs that print files (Get-Content, type, cat…): the whole command, like "Get-Content README.md",
  *   because the program alone would allow reading any file. commandAllowed matches such a rule exactly. null
  *   when it names no file.
- * - Deletes (Remove-Item, rm, del…, also by path or after cmd /c), and the git subcommands reset, clean, rm and
- *   force pushes: null, so the next one asks again. npm rm removes a package, not files, so it gets a rule.
+ * - Deletes (Remove-Item, rm, del…, also by path or after cmd /c), the git subcommands reset, clean, rm and
+ *   force pushes, git config (a setting such as core.fsmonitor runs a program in later git commands) and
+ *   git filter-branch: null, so the next one asks again. npm rm removes a package, not files, so it gets a rule.
  * - Anything else: the program, like "dir".
  */
 export function suggestPrefix(command) {
@@ -479,24 +599,27 @@ export function suggestPrefix(command) {
   if (words.length === 0) return '';
   const program = words[0];
   const second = words[1];
+  const { at, name } = commandProgram(words);
+  // git behind a launcher gets no rule: "cmd /c git" would allow every git command.
+  if (name === 'git' && at > 0) return null;
   let prefix = program;
-  if (LAUNCHERS.test(program)) {
+  if (LAUNCHERS.test(programName(program))) {
     const firstNonOption = words.findIndex((word, index) => index > 0 && !/^[-/]/.test(word));
     prefix = (firstNonOption === -1 ? words : words.slice(0, firstNonOption + 1)).join(' ');
-  } else if (/^(git|npm|pnpm|yarn|dotnet|cargo|go|pip\d*|docker|kubectl|az|gh)(\.exe)?$/i.test(program)) {
+  } else if (name === 'git' || /^(npm|pnpm|yarn|dotnet|cargo|go|pip\d*|docker|kubectl|az|gh)(\.exe)?$/i.test(program)) {
     // An option before the subcommand (git -C dir status) is too specific to generalize.
     if (second?.startsWith('-')) prefix = first;
     else if (second) prefix = `${program} ${second}`;
   }
-  // "git reset" as a rule would also allow git reset --hard. The subcommand is the first word that is no option and
-  // not the folder or setting after -C or -c, so git -C sub reset --hard counts too, and git commit -m "clean up" not.
-  const subcommand = /^git(\.exe)?$/i.test(program) ? words.find((word, index) => index > 0 && !word.startsWith('-') && !/^-[Cc]$/.test(words[index - 1]))?.toLowerCase() : null;
+  // "git reset" as a rule would also allow git reset --hard, also as git -C sub reset --hard (see gitSubcommandAt).
+  const subcommand = name === 'git' ? words[gitSubcommandAt(words, 0)]?.toLowerCase() : null;
   const forcePush = subcommand === 'push' && words.some((word) => /^(-f|--force.*|\+.+)$/i.test(word));
-  const { name } = commandProgram(words);
-  if (DELETERS.test(name) || ['reset', 'clean', 'rm'].includes(subcommand) || forcePush) return null;
+  if (DELETERS.test(name) || ['reset', 'clean', 'rm', 'config', 'filter-branch'].includes(subcommand) || forcePush) return null;
   if (FILE_READERS.test(name)) {
     const fileRule = readerWithoutFile(first) ? null : first;
     return fileRule;
   }
+  // A rule cut inside a quoted path ("C:\Program) would allow every program whose path starts that way.
+  if ((prefix.match(/"/g) || []).length % 2 === 1 || (prefix.match(/'/g) || []).length % 2 === 1) return null;
   return prefix;
 }

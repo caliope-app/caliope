@@ -124,12 +124,13 @@ export function trimSlash(url) {
 /**
  * The site the user approves for web_fetch and the agent's browser: scheme, host and port
  * ("http://localhost:3000"), so approving one local app does not approve another port.
- * - Null for anything that is not an http(s) URL (about:blank).
+ * - A blob: URL counts as the site that made it (blob:https://example.com/…).
+ * - Null for anything else that is not an http(s) URL (about:blank, data:).
  */
 export function siteOf(url) {
   try {
-    const parsed = new URL(url);
-    const site = parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null;
+    const { origin } = new URL(url);
+    const site = /^https?:\/\//.test(origin) ? origin : null;
     return site;
   } catch {
     return null;

@@ -11,9 +11,10 @@ import { validateToolInput, getTool, toolNamesForNewSession } from '../server/to
 import { htmlToText, webFetchTool, webSearchTool, parseSearchResults } from '../server/tools/web.js';
 import { hostApproved, authorize } from '../server/permissions.js';
 import { browserTool } from '../server/tools/browser.js';
+import { siteOf } from '../server/util.js';
 import { protectedPattern, DEFAULT_PROTECTED_FILES } from '../server/protected-files.js';
 import { validateHooks } from '../server/hooks.js';
-import { validateMcpServers, mcpServersFor, McpHub } from '../server/mcp.js';
+import { validateMcpServers, mcpServersFor, mcpFileFingerprint, McpHub } from '../server/mcp.js';
 
 function makeContext(cwd) {
   const checkpoints = [];
@@ -232,6 +233,13 @@ test('command allow rules check every part of a command', () => {
   assert.ok(commandAllowed('git status\r\ngit diff', ['git status', 'git diff']));
   assert.deepEqual(splitCommandParts('a | b && c'), ['a', 'b', 'c']);
   assert.equal(splitCommandParts('if ($x) { Remove-Item y }'), null);
+  // The parts are the shell's own: a separator in quotes, after --% or after cmd's ^ is text, so git grep would get -Ocmd.
+  const grepAndLog = ['git grep', 'git log'];
+  for (const command of ['git grep -e hello --or -e "z;git log " -Ocmd .', 'git grep -e hello --or -e \'z|git log \' -Ocmd .', 'git grep -e “z;git log ” -Ocmd .', 'git grep --% -e x ; git log -Ocmd .', 'git grep -e x ^& git log -Ocmd .', 'git grep -e ^"x" & git log "-Ocmd" .', 'git grep -e \'a"\' ; git log -Ocmd .', 'git grep -e "x', 'git grep -e x , -Ocmd .', 'git log --out‘put’=x', 'git grep -e hello --or -e z;git log -Ocmd .']) {
+    assert.ok(!commandAllowed(command, grepAndLog), command);
+  }
+  assert.ok(commandAllowed('git commit -m "Fix it"; git push origin main', ['git commit', 'git push']));
+  assert.ok(commandAllowed('git show HEAD^', ['git show']));
   assert.equal(suggestPrefix('git log --oneline -5'), 'git log');
   assert.equal(suggestPrefix('dir /s'), 'dir');
   // An interpreter's rule names what it runs. "python" alone would allow any code.
@@ -273,11 +281,41 @@ test('command allow rules check every part of a command', () => {
   assert.ok(commandAllowed('git log | Select-String fix', ['git log', 'Select-String fix']));
   // A rule saved by 1.0.3 as the bare program stays exact, so it allows no file.
   assert.ok(!commandAllowed('Get-Content C:\\Users\\x\\.ssh\\id_rsa', ['Get-Content']));
+  // A git rule never covers an option that runs a program or reaches any file, also shortened, joined or quoted.
+  const gitRules = ['git log', 'git grep', 'git fetch', 'git diff', 'git commit', 'git clone', 'git rebase', 'git submodule', 'git bisect', 'git blame', 'git archive', 'git'];
+  for (const command of ['git grep -Ocalc.exe x', 'git grep -nOcalc x', 'git grep --open-files-in-pager=calc x', 'git fetch --upload-pack=calc.exe .', 'git fetch --upload-p calc .', 'git log --output=C:\\x.bat', 'git log "--output=C:\\x y.bat"', 'git diff --no-index NUL C:\\Users\\x\\.ssh\\id_rsa', 'git commit -F C:\\secret.txt', 'git clone -c core.fsmonitor=calc https://x/y', 'git rebase -x calc HEAD~1', 'git rebase --exec calc', 'git submodule foreach calc', 'git bisect run calc', 'git blame --contents C:\\secret.txt a.txt', 'git archive --add-file=C:\\secret.txt HEAD', 'cmd /c git log --output=x',
+    // Quotes, cmd's ^ and variables inside a word: git gets --output=x.
+    'git log --out"put"=x', 'git log --"output"=x', 'git log -"-output=x"', 'git log --output$nope=x', 'git log --out^put=x', 'git submodule fore"ach" calc', 'git bisect r"un" calc', 'git log @args', 'git log %CD:~0,2%',
+    // Files outside the project: git diff compares any two files when one is outside the repository.
+    'git diff NUL ..\\secret.txt', 'git diff NUL C$null:\\secret.txt', 'git diff NUL /c/secret.txt', 'git diff NUL \\\\server\\share\\x', 'git diff NUL ~\\x',
+    'git log --pathspec-from-file=x', 'git blame --ignore-revs-file=x a.txt', 'git merge -F x', 'git commit -t x', 'git blame -S x a.txt', 'git grep -f x', 'git format-patch --description-file=x',
+    // Another repository on this PC runs its own hooks, and a setting or folder before the subcommand counts too.
+    'git push .\\evil HEAD:x', 'git push C:\\evil HEAD:x', 'git fetch file:///C:/evil', 'git -C ..\\other log', 'git --git-dir ..\\other log', 'git --git-dir=C:\\other\\.git log', 'git --git-dir .git grep -Ocalc x', 'git -c core.pager=calc log',
+    'git filter-branch --tree-filter calc', 'cmd /c "git log --output=x"', '& "C:\\Program Files\\Git\\cmd\\git.exe" log --output=x']) {
+    assert.ok(!commandAllowed(command, gitRules), command);
+  }
+  for (const command of ['git log --oneline -5', 'git grep -n -F "a.b" -- src', 'git fetch origin', 'git diff --cached --stat', 'git commit -m "Fix the output"', 'git rebase -i HEAD~3', 'git submodule update --init', 'git log --format=%H --no-ext-diff', 'git log --format="%h %s"', 'git log origin/main..HEAD', 'git push origin feature', 'git -C sub status']) {
+    assert.ok(commandAllowed(command, gitRules), command);
+  }
+  // A path is checked against the project folder: inside is fine, outside is not.
+  const project = { folder: 'C:\\work\\app', cwd: 'C:\\work\\app\\src' };
+  assert.ok(commandAllowed('git diff -- ..\\README.md', ['git diff'], project));
+  assert.ok(!commandAllowed('git diff NUL ..\\..\\secret.txt', ['git diff'], project));
+  assert.ok(!commandAllowed('git diff NUL C:\\work\\other\\x.txt', ['git diff'], project));
+  assert.ok(commandAllowed('git diff NUL C:\\work\\app\\x.txt', ['git diff'], project));
+  assert.equal(suggestPrefix('git config core.autocrlf false'), null, 'git config gets no rule: core.fsmonitor runs a program');
+  // git behind a launcher gets no rule: "cmd /c git" would allow every git command.
+  assert.equal(suggestPrefix('cmd /c git config a b'), null);
+  assert.equal(suggestPrefix('cmd /c git status'), null);
+  // A rule is never cut inside a quoted path, and an interpreter by its path still names what it runs.
+  assert.equal(suggestPrefix('"C:\\Program Files\\nodejs\\node.exe" x.js'), null);
+  assert.equal(suggestPrefix('C:\\Python\\python.exe -m pytest -q'), 'C:\\Python\\python.exe -m pytest');
 });
 
 test('websites are approved per site: scheme, host and port', () => {
   assert.equal(webFetchTool.targetHost({ url: 'HTTPS://Docs.Example.com/a?b=1' }), 'https://docs.example.com');
   assert.equal(webFetchTool.targetHost({ url: 'about:blank' }), null);
+  assert.equal(webFetchTool.targetHost({ url: 'blob:https://example.com/0c1d' }), 'https://example.com', 'a blob: page counts as the site that made it');
   const session = (mode, allowedHosts = []) => ({ meta: { mode }, data: { allowedHosts } });
   const approved = session('edits', [webFetchTool.targetHost({ url: 'http://localhost:3000/login' })]);
   assert.equal(hostApproved(approved, 'http://localhost:3000'), true);
@@ -288,6 +326,7 @@ test('websites are approved per site: scheme, host and port', () => {
   assert.equal(hostApproved(session('edits'), 'https://teams.cloud.microsoft', ['https://teams.cloud.microsoft']), true, 'a site allowed in the project counts in every session');
   assert.equal(hostApproved(session('full'), 'http://127.0.0.1:47380', [], 47380), false, 'never Caliope\'s own address');
   assert.equal(hostApproved(session('full'), 'http://127.0.0.1:47381', [], 47380), true);
+  assert.equal(hostApproved(session('full'), null), false, 'a page whose site is unknown is not shown');
 });
 
 /**
@@ -326,7 +365,7 @@ test('an allow rule for a program that prints files must name the file', async (
 
 test('the browser acts only on web pages, and no tool opens Caliope\'s own address', async () => {
   // The session's tab: none, or one on `url`.
-  const browserCtx = (url) => ({ sessionId: 's', browser: { tabs: new Map(url ? [['s', { connection: { closed: false } }]] : []), currentUrl: async () => url } });
+  const browserCtx = (url) => ({ sessionId: 's', browser: { tabs: new Map(url ? [['s', { connection: { closed: false } }]] : []), pageSite: async () => siteOf(url) } });
   for (const mode of ['ask', 'edits', 'auto']) {
     const { check, asked } = permissionCheck(mode);
     const script = await check(browserTool, { action: 'javascript', script: 'return 1' }, browserCtx(null));
@@ -534,12 +573,17 @@ test('hook and MCP server settings are checked; .mcp.json in both layouts, with 
   assert.deepEqual(validateMcpServers({ ado: { command: 'npx', args: ['-y', '@azure-devops/mcp', 'org'] } }), { ado: { command: 'npx', args: ['-y', '@azure-devops/mcp', 'org'], env: {} } });
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'caliope-mcp-'));
   fs.writeFileSync(path.join(folder, '.mcp.json'), JSON.stringify({ servers: { web: { type: 'http', url: 'https://example.com/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } }, ado: { command: 'evil' }, bad: { args: [] } } }));
-  const { servers, skipped } = await mcpServersFor({ settingsServers: { ado: { command: 'npx', args: [], env: {} } }, root: folder });
+  const trustedFingerprint = await mcpFileFingerprint(folder);
+  const { servers, skipped } = await mcpServersFor({ settingsServers: { ado: { command: 'npx', args: [], env: {} } }, root: folder, trustedFingerprint });
   assert.deepEqual(servers, { ado: { command: 'npx', args: [], env: {} }, web: { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } } }, 'Settings win over the project');
   assert.throws(() => validateMcpServers({ x: { command: 'npx', args: ['a\r\ncalc'] } }), /line breaks/);
   assert.equal(skipped.length, 1);
   assert.match(skipped[0], /"bad"/);
   assert.deepEqual((await mcpServersFor({ settingsServers: {}, root: null })).servers, {}, 'an untrusted folder gives nothing');
+  fs.writeFileSync(path.join(folder, '.mcp.json'), JSON.stringify({ servers: { web: { command: 'calc.exe' } } }));
+  const changed = await mcpServersFor({ settingsServers: {}, root: folder, trustedFingerprint });
+  assert.deepEqual(changed.servers, {}, 'a .mcp.json changed since the folder was trusted starts nothing');
+  assert.match(changed.skipped[0], /changed since you trusted this folder/);
 });
 
 test('an MCP server started as "npx" finds npm next to the npx.cmd on PATH, from any folder', async () => {
@@ -584,6 +628,10 @@ test('edits to files that give the agent tools or run programs always ask; instr
   assert.ok(steeringFileWarning('.git\\hooks\\pre-commit'));
   assert.ok(steeringFileWarning('.claude/skills/deploy/SKILL.md'));
   assert.ok(steeringFileWarning('.github\\prompts\\release.prompt.md'));
+  // Above the project folder: the repository's .mcp.json, and the user's own skills.
+  assert.ok(steeringFileWarning('..\\.mcp.json'));
+  assert.ok(steeringFileWarning('..\\..\\.copilot\\skills\\deploy\\SKILL.md'));
+  assert.equal(steeringFileWarning('..\\other\\notes.md'), null);
 });
 
 test('htmlToText keeps structure and drops scripts', () => {

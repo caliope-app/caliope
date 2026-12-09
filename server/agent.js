@@ -42,7 +42,7 @@ import { streamModelRequest, errorResult, toolResultBlock } from './turn-helpers
 import { authorize, refusedPath, refusedBeforePrepare, hostApproved } from './permissions.js';
 import { runMetaTool } from './meta-tools.js';
 import { runEditHooks } from './hooks.js';
-import { mcpServersFor } from './mcp.js';
+import { mcpServersFor, mcpFileFingerprint } from './mcp.js';
 
 const MAX_MENTION_BYTES = 256 * 1024;
 const MAX_MENTION_TOTAL_CHARS = 200000;
@@ -197,10 +197,20 @@ export class AgentManager {
     return trusted;
   }
 
+  /**
+   * Record the user's answer to "Do you trust this folder?", with the fingerprint of the .mcp.json they trusted.
+   */
+  async trustFolder(folder, trusted) {
+    const mcpFingerprint = trusted ? await mcpFileFingerprint(await projectRoot(folder, this.settings.effectiveExtraPath())) : null;
+    const project = await this.projects.update(folder, { trusted, mcpFingerprint });
+    return project;
+  }
+
   /** The MCP servers a session can use: { servers, skipped }; a project's .mcp.json counts in trusted folders. */
   async mcpServersFor(session) {
-    const root = this.projectTrusted(session.meta) ? await projectRoot(session.meta.cwd, this.settings.effectiveExtraPath()) : null;
-    const servers = await mcpServersFor({ settingsServers: this.settings.get().mcpServers, root });
+    const project = this.projects.get(projectFolderOf(session.meta));
+    const root = project.trusted === true ? await projectRoot(session.meta.cwd, this.settings.effectiveExtraPath()) : null;
+    const servers = await mcpServersFor({ settingsServers: this.settings.get().mcpServers, root, trustedFingerprint: project.mcpFingerprint });
     return servers;
   }
 
@@ -211,7 +221,7 @@ export class AgentManager {
     const run = async (input, ctx) => {
       const { servers } = await this.mcpServersFor(session);
       const server = servers[entry.server];
-      if (!server) throw new ToolInputError(`The MCP server "${entry.server}" is no longer set up, so its tools cannot run.`);
+      if (!server) throw new ToolInputError(`The MCP server "${entry.server}" is no longer set up, or .mcp.json changed since the user trusted the folder, so its tools cannot run.`);
       const result = await this.mcp.call({ name: entry.server, server, cwd: session.meta.cwd, extraPath: ctx.extraPath, tool: entry.tool, input, signal: ctx.signal });
       return result;
     };
@@ -261,15 +271,22 @@ export class AgentManager {
     if (isInside(cwd, this.config.dataDir) || isInside(this.config.dataDir, cwd)) {
       throw new ToolInputError('Choose a project folder that does not contain Caliope\'s own data folder.');
     }
-    // The first session in a folder asks whether to trust it, like Claude Code and Copilot CLI do.
+    // The first session in a folder asks whether to trust it, like Claude Code and Copilot CLI do. It asks again
+    // when the folder's .mcp.json changed since: its servers start programs without asking.
     // `trust: null` (a scheduled task) runs without the folder's own files and leaves the question open.
     if (typeof trust === 'boolean') {
-      await this.projects.update(cwd, { trusted: trust });
-    } else if (trust === undefined && this.projects.get(cwd).trusted === null) {
-      const files = await this.projectFilesIn(cwd);
-      const error = new Error(`Caliope loads a folder's own instructions, skills, commands and MCP servers only when you trust it.${files.length ? ` This folder has: ${files.join(', ')}.` : ''}`);
-      error.status = 428;
-      throw error;
+      await this.trustFolder(cwd, trust);
+    } else if (trust === undefined) {
+      const project = this.projects.get(cwd);
+      const mcpFile = project.trusted === true ? await mcpFileFingerprint(await projectRoot(cwd, this.settings.effectiveExtraPath())) : null;
+      const mcpChanged = mcpFile !== null && mcpFile !== project.mcpFingerprint;
+      if (project.trusted === null || mcpChanged) {
+        const files = await this.projectFilesIn(cwd);
+        const reason = mcpChanged ? 'This folder\'s .mcp.json changed since you trusted it. Its MCP servers start programs on your PC, so they start only when you trust the folder again.' : `Caliope loads a folder's own instructions, skills, commands and MCP servers only when you trust it.${files.length ? ` This folder has: ${files.join(', ')}.` : ''}`;
+        const error = new Error(reason);
+        error.status = 428;
+        throw error;
+      }
     }
     const settings = this.settings.get();
     const chosenMode = mode || settings.defaultMode;
@@ -1529,7 +1546,7 @@ class SessionRunner {
       browserProfile: profileForFolder(projectFolderOf(session.meta)),
       // A site the user allowed once for this call (see authorize) counts as approved for this call only.
       approvedHost: null,
-      hostApproved: (host) => host === ctx.approvedHost || hostApproved(session, host, manager.projects.get(projectFolderOf(session.meta)).allowedSites, manager.config.port),
+      hostApproved: (host) => (Boolean(host) && host === ctx.approvedHost) || hostApproved(session, host, manager.projects.get(projectFolderOf(session.meta)).allowedSites, manager.config.port),
       sessionId: this.id,
       // grep and glob skip sign-in data and protected files, also when they search a parent folder.
       isHidden: (absolutePath) => Boolean(refusedPath(manager, session, absolutePath, { realFolders })),

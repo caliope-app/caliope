@@ -63,7 +63,7 @@ export async function buildSystemPrompt({ cwd, settings, extraPath, toolNames, s
 - To do something later or repeatedly (a reminder, a check every few minutes until a pipeline finishes, a daily report), use the schedule tool instead of waiting.
 - If the request is ambiguous in a way that changes the result, ask with ask_user instead of guessing.
 - If a tool call is denied, don't repeat it unchanged; adjust your approach or ask the user.
-- To add an MCP server for this project, write it to .mcp.json in the project folder: {"mcpServers": {"name": {"command": "...", "args": [...]}}} or {"url": "..."} for an HTTP server. Caliope starts it in new sessions once the user trusts the folder.`,
+- To add an MCP server for this project, write it to .mcp.json in the project folder: {"mcpServers": {"name": {"command": "...", "args": [...]}}} or {"url": "..."} for an HTTP server. A new session asks the user to trust the folder again, then starts it.`,
 
     `# Communicating
 - Before your first tool call, say in one sentence what you are going to do. Keep notes between steps short.

@@ -40,9 +40,6 @@ function panelViewport(size) {
   const height = Math.round(Math.min(1200, Math.max(500, Number(size?.height) || VIEWPORT.height)));
   return { width, height };
 }
-// Actions whose result shows the page. It is withheld when the page is on a site the user has not approved.
-// A batch checks after each of its steps (see runBatch).
-const SHOWS_PAGE = new Set(['navigate', 'read', 'screenshot', 'click', 'back', 'forward', 'javascript', 'console', 'network']);
 // Actions that only look at the page, so they need no approval.
 const READ_ACTIONS = new Set(['read', 'screenshot', 'wait', 'scroll', 'console', 'network']);
 // A batch runs these. `navigate` stays a call of its own, so a new site is approved before the agent acts on it.
@@ -399,7 +396,8 @@ export class AgentBrowser {
       // Leaving a page and plain alerts are accepted. Confirm and prompt are cancelled, as the safer answer.
       const accept = type === 'alert' || type === 'beforeunload';
       tab.connection.send('Page.handleJavaScriptDialog', { accept }, tab.cdpSession).catch(() => {});
-      tab.notes.push(`The page showed a ${type} dialog${text ? ` saying "${String(text).slice(0, 300)}"` : ''}; Caliope answered ${accept ? 'OK' : 'Cancel'}.`);
+      // `page`: the page the note's text comes from. It reaches the agent only when that page's site is approved.
+      tab.notes.push({ text: `The page showed a ${type} dialog${text ? ` saying "${String(text).slice(0, 300)}"` : ''}; Caliope answered ${accept ? 'OK' : 'Cancel'}.`, page: message.params.url || '' });
       return;
     }
     if (message.method === 'Target.targetCreated' && message.params.targetInfo.type === 'page') {
@@ -412,7 +410,7 @@ export class AgentBrowser {
       for (const [sessionId, tab] of this.tabs) {
         if (tab.key !== key || tab.targetId !== message.params.targetId) continue;
         if (tab.opener && !tab.connection.closed) {
-          tab.opener.notes.push('The tab the page had opened was closed; back on the page that opened it.');
+          tab.opener.notes.push({ text: 'The tab the page had opened was closed; back on the page that opened it.' });
           this.tabs.set(sessionId, tab.opener);
         } else {
           this.tabs.delete(sessionId);
@@ -424,7 +422,8 @@ export class AgentBrowser {
   async followPopup(sessionId, opener, targetInfo) {
     const tab = await this.attach(opener.connection, targetInfo.targetId, opener.key);
     tab.opener = opener;
-    tab.notes.push(`The page opened a new tab${targetInfo.url && targetInfo.url !== 'about:blank' ? ` (${targetInfo.url})` : ''}; you are now working in it. Closing it (or the page closing itself) returns to the previous page.`);
+    const address = targetInfo.url && targetInfo.url !== 'about:blank' ? targetInfo.url : null;
+    tab.notes.push({ text: `The page opened a new tab${address ? ` (${address})` : ''}; you are now working in it. Closing it (or the page closing itself) returns to the previous page.`, ...(address ? { page: address } : {}) });
     this.tabs.set(sessionId, tab);
   }
 
@@ -443,17 +442,21 @@ export class AgentBrowser {
 
   /**
    * Keep a page's console messages and requests for the "console" and "network" actions. True when `message`
-   * was one of those events. The main frame's document request starts a new page, whose logs start empty.
+   * was one of those events.
+   * - A new page in the tab, also one back from the back/forward cache, starts with empty logs: what the page
+   *   before it logged or sent, also while it was being left, never shows on the new page, which can be on
+   *   another site. The new page's own requests, from its document request on, share its loaderId.
    */
   recordPageEvent(tab, message) {
     const params = message.params;
+    if (message.method === 'Page.frameNavigated' && !params.frame.parentId) {
+      tab.console = [];
+      for (const [requestId, request] of tab.requests) if (request.loaderId !== params.frame.loaderId) tab.requests.delete(requestId);
+      return true;
+    }
     if (message.method === 'Network.requestWillBeSent') {
-      if (params.type === 'Document' && params.frameId === tab.targetId && !params.redirectResponse) {
-        tab.console = [];
-        tab.requests.clear();
-      }
       if (params.request.url.startsWith('data:')) return true;
-      tab.requests.set(params.requestId, { method: params.request.method, url: params.request.url, type: params.type || 'Other', status: null, failed: null });
+      tab.requests.set(params.requestId, { method: params.request.method, url: params.request.url, type: params.type || 'Other', status: null, failed: null, loaderId: params.loaderId });
       if (tab.requests.size > MAX_REQUESTS) tab.requests.delete(tab.requests.keys().next().value);
       return true;
     }
@@ -487,7 +490,10 @@ export class AgentBrowser {
     tab.viewport = { ...size };
   }
 
-  /** Notes about dialogs and new tabs since the last action, for the tool result. */
+  /**
+   * Notes about dialogs and new tabs since the last action, for the tool result: { text, page }.
+   * - `page`: the address of the page the text comes from, absent for Caliope's own words.
+   */
   takeNotes(sessionId) {
     const tab = this.tabs.get(sessionId);
     if (!tab) return [];
@@ -580,6 +586,21 @@ export class AgentBrowser {
   async currentUrl(connection, tab) {
     try {
       return await this.evaluate(connection, tab, 'location.href', 3000);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The site of the tab's page as the browser sees it, which the page cannot change.
+   * - An about:blank or blob: page counts as the site that made it, an error page as the address that failed.
+   * - Null when the page is on no web site, or the browser does not answer.
+   */
+  async pageSite(connection, tab) {
+    try {
+      const { frameTree } = await connection.send('Page.getFrameTree', {}, tab.cdpSession, 5000);
+      const site = siteOf(frameTree.frame.unreachableUrl || frameTree.frame.securityOrigin);
+      return site;
     } catch {
       return null;
     }
@@ -841,14 +862,14 @@ export const browserTool = {
   },
   /**
    * Site (scheme, host and port) the action will act on: the target for navigate, otherwise the current page.
-   * - null when that is no http(s) page: no tab yet, an empty tab (about:blank), or an address such as file: or data:.
+   * - null when that is no web page: no tab yet, an empty tab, an address such as data:, or no answer (see pageSite).
    */
   async targetHost(input, ctx) {
     if (input.action === 'navigate') return siteOf(input.url);
     const browser = ctx.browser;
     const tab = browser.tabs.get(ctx.sessionId);
     if (!tab || tab.connection.closed) return null;
-    const site = siteOf(await browser.currentUrl(tab.connection, tab));
+    const site = await browser.pageSite(tab.connection, tab);
     return site;
   },
   /** The label of element `ref` on the current page, for approval prompts ("Click [7] "Delete""). */
@@ -870,6 +891,8 @@ export const browserTool = {
   /**
    * Run one action. Stopping the turn returns at once (the browser may finish the action by itself).
    * Notes about dialogs Caliope answered and tabs the page opened are added to the result.
+   * - A redirect, link or popup can take the page to a site the user has not approved. Nothing of that page reaches
+   *   the agent: not its content, the text of its script errors and dialogs, or its address beyond the site.
    */
   async run(input, ctx) {
     const browser = ctx.browser;
@@ -877,28 +900,32 @@ export const browserTool = {
     // The approval was for the site the page showed then. A page that moved to another site while the user
     // decided is not acted on.
     if (ctx.actingHost !== undefined && input.action !== 'navigate') {
-      const site = siteOf(await browser.currentUrl(connection, tab).catch(() => null));
+      const site = await browser.pageSite(connection, tab);
       if (site !== ctx.actingHost) throw new ToolInputError(`The page moved to ${site || 'another page'} while the user decided, so nothing was done. Read the page again.`);
     }
     const stopped = new Promise((resolve, reject) => ctx.signal?.addEventListener('abort', () => reject(abortError()), { once: true }));
     stopped.catch(() => {});
     // The Browser panel takes no input from the user meanwhile, so the two don't click into each other.
     browser.busy.add(ctx.sessionId);
-    let result;
+    let result = null;
+    let failure = null;
     try {
       result = await Promise.race([this.act(input, ctx, browser, connection, tab), stopped]);
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      failure = error;
     } finally {
       browser.busy.delete(ctx.sessionId);
     }
-    // A redirect, link or popup can take the page to a site the user has not approved. Its content stays hidden.
-    if (SHOWS_PAGE.has(input.action)) {
-      const current = browser.tabs.get(ctx.sessionId) || tab;
-      const url = await browser.currentUrl(current.connection, current).catch(() => null);
-      if (!ctx.hostApproved(siteOf(url))) return { content: `The page is now at ${url}, a site the user has not approved for this session, so it is not shown. To see it, open it with navigate (the user is asked first).`, meta: { url, withheld: true } };
-    }
-    const notes = browser.takeNotes(ctx.sessionId);
+    const notes = browser.takeNotes(ctx.sessionId).filter((note) => note.page === undefined || ctx.hostApproved(siteOf(note.page)));
+    const hidden = await hiddenPlace(ctx, browser, tab, result?.meta);
+    // A batch that stopped there already reports only the steps before.
+    if (hidden && result?.meta?.withheld) return result;
+    if (hidden) return { content: `The page is now ${hidden}, so ${failure ? 'what happened there is' : 'it is'} not shown. To see it, open it with navigate (the user is asked first).`, meta: { withheld: true } };
+    if (failure) throw failure;
     if (notes.length === 0) return result;
-    const noted = Array.isArray(result.content) ? { ...result, content: [...result.content, { type: 'text', text: notes.join('\n') }] } : { ...result, content: `${result.content}\n\n${notes.join('\n')}` };
+    const text = notes.map((note) => note.text).join('\n');
+    const noted = Array.isArray(result.content) ? { ...result, content: [...result.content, { type: 'text', text }] } : { ...result, content: `${result.content}\n\n${text}` };
     return noted;
   },
   async act(input, ctx, browser, connection, tab) {
@@ -1053,13 +1080,13 @@ export const browserTool = {
         if (isAbortError(error)) throw error;
         throw new ToolInputError(`Step ${index + 1} (${step.action}) failed: ${error.message}${rest}${reports.length ? `\n\nBefore it:\n${reports.join('\n')}` : ''}`);
       }
-      const now = browser.tabs.get(ctx.sessionId) || current;
-      url = await browser.currentUrl(now.connection, now);
-      if (!ctx.hostApproved(siteOf(url))) {
-        reports.push(`${index + 1}. The page is now at ${url}, a site the user has not approved for this session, so it is not shown.${rest}`);
+      const hidden = await hiddenPlace(ctx, browser, current, result.meta);
+      if (hidden) {
+        reports.push(`${index + 1}. The page is now ${hidden}, so it is not shown.${rest}`);
         withheld = true;
         break;
       }
+      url = result.meta?.url ?? url;
       const parts = Array.isArray(result.content) ? result.content : [{ type: 'text', text: result.content }];
       images.push(...parts.filter((part) => part.type === 'image'));
       const text = parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
@@ -1071,6 +1098,21 @@ export const browserTool = {
     return { content, meta: { url, steps: steps.length, withheld } };
   },
 };
+
+/**
+ * Where the page is when the agent may not see it, for the tool result. Null when it may.
+ * - Checks the tab's page now and the page `meta.url` says the result came from.
+ * - Names only the site: the rest of the address is the page's own text.
+ */
+async function hiddenPlace(ctx, browser, tab, meta) {
+  const current = browser.tabs.get(ctx.sessionId) || tab;
+  const sites = [await browser.pageSite(current.connection, current)];
+  if (typeof meta?.url === 'string') sites.push(siteOf(meta.url));
+  const hidden = sites.find((site) => !ctx.hostApproved(site));
+  if (hidden === undefined) return null;
+  const place = hidden ? `at ${hidden}, a site the user has not approved for this session` : 'on no web site Caliope can name (an empty tab, or a page that does not answer)';
+  return place;
+}
 
 /** True for an action that only looks at the page, also a batch of only such steps. */
 export function isBrowserReadAction(input) {

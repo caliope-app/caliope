@@ -116,6 +116,13 @@ function permissionPrompt(waiting) {
       h('pre', { class: 'command' }, waiting.prompt),
     );
     alwaysButton = null;
+  } else if (waiting.request === 'remember') {
+    title = waiting.replace ? (waiting.note ? 'Change a note in the project memory?' : 'Remove a note from the project memory?') : 'Add this to the project memory?';
+    allowLabel = 'Save';
+    bodyElement.append(h('div', { class: 'muted' }, 'Every new session in this project starts with the project memory. The project page shows it.'));
+    if (waiting.note) bodyElement.append(h('pre', { class: 'command' }, waiting.note));
+    if (waiting.replace) bodyElement.append(h('div', { class: 'faint', style: { fontSize: '12px' } }, waiting.note ? 'Instead of:' : 'The note:'), h('pre', { class: 'command' }, waiting.replace));
+    alwaysButton = null;
   } else if (waiting.request === 'mcp') {
     title = `Let ${waiting.server} run ${waiting.toolName}?`;
     allowLabel = 'Run';

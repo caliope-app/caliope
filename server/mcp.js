@@ -1,6 +1,6 @@
 // MCP servers (Model Context Protocol): tools from other programs, such as Azure DevOps.
 // - Servers come from Settings → MCP servers (every project) and from a project's .mcp.json, which
-//   Caliope only reads once the user trusted the folder. With the same name, Settings win.
+//   Caliope only reads once the user trusted the folder, and only as it was then. With the same name, Settings win.
 // - A session's MCP tools are fixed when it starts, like its other tools, and are named
 //   mcp__<server>__<tool>.
 // - A server starts when a session needs it and keeps running for the sessions in that folder until
@@ -17,7 +17,7 @@ import { commandEnvironment } from './tools/shell.js';
 import { killProcessTree, protectSecret, unprotectSecret } from './windows.js';
 import { readSseEvents } from './sse-parser.js';
 import { pathKey } from './tools/paths.js';
-import { isPlainObject, readJson, truncateMiddle, writeJsonAtomic } from './util.js';
+import { isPlainObject, readJson, sha256, truncateMiddle, writeJsonAtomic } from './util.js';
 
 const PROTOCOL_VERSION = '2025-06-18';
 // npx may first download the server.
@@ -70,17 +70,37 @@ function normalizeServer(name, server) {
 }
 
 /**
+ * Fingerprint of `root`/.mcp.json, or null without that file.
+ * - Trusting a folder records it. The servers of a file that changed since then do not start (see mcpServersFor).
+ */
+export async function mcpFileFingerprint(root) {
+  try {
+    const fingerprint = sha256(await fsp.readFile(path.join(root, '.mcp.json'), 'utf8'));
+    return fingerprint;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The MCP servers a session can use: the user's from Settings, plus those in `root`/.mcp.json when
  * the folder is trusted (`root` is null otherwise). Reads both the "mcpServers" (Claude Code) and the
  * "servers" (VS Code) layout. Servers it cannot use are listed in `skipped`.
+ * - `trustedFingerprint`: the file's fingerprint when the user trusted the folder. A file changed since, for
+ *   example by a checked-out branch, starts none of its servers, also in sessions that already run.
  */
-export async function mcpServersFor({ settingsServers, root }) {
+export async function mcpServersFor({ settingsServers, root, trustedFingerprint = null }) {
   const servers = { ...settingsServers };
   const skipped = [];
   if (!root) return { servers, skipped };
   let file;
   try {
-    file = JSON.parse(await fsp.readFile(path.join(root, '.mcp.json'), 'utf8'));
+    const text = await fsp.readFile(path.join(root, '.mcp.json'), 'utf8');
+    if (sha256(text) !== trustedFingerprint) {
+      skipped.push('.mcp.json changed since you trusted this folder, so its servers do not start. A new session asks whether you trust the folder again.');
+      return { servers, skipped };
+    }
+    file = JSON.parse(text);
   } catch (error) {
     if (error.code !== 'ENOENT') skipped.push(`.mcp.json could not be read: ${error.message}`);
     return { servers, skipped };

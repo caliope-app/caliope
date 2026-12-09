@@ -261,8 +261,13 @@ async function main() {
   if (!config.stay) {
     // Close when no window has been connected for a while, no turn is working or waiting for the user,
     // and no background command runs. "Keep running for scheduled tasks" keeps Caliope running for the next task.
+    // A check that runs far too late means the PC slept: the window then gets the full wait to connect again.
+    let lastCheckAt = Date.now();
     setInterval(() => {
-      if (hub.clientCount === 0 && !agents.isBusy() && !settings.get().keepRunning && Date.now() - hub.lastClientAt > IDLE_SHUTDOWN_MS) shutdown('no window open');
+      const now = Date.now();
+      if (now - lastCheckAt > 30000) hub.lastClientAt = now;
+      lastCheckAt = now;
+      if (hub.clientCount === 0 && !agents.isBusy() && !settings.get().keepRunning && now - hub.lastClientAt > IDLE_SHUTDOWN_MS) shutdown('no window open');
     }, 5000);
   }
 
